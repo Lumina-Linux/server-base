@@ -1,1 +1,1 @@
-Server = https://archive.archlinux.org/repos/2026/07/28/$repo/os/$arch
+Server = https://repo.luminalinux.org/arch-snapshot-server/$repo/os/$arch

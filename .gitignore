@@ -1,0 +1,14 @@
+# Build artifacts
+work/
+out/
+*.iso
+*.iso.sha512
+*.iso.sig
+
+# Never commit local pacman gnupg state or private keys
+lumina/airootfs/etc/pacman.d/gnupg/
+*.key
+*.rev
+S.gpg-agent*
+S.dirmngr
+S.keyboxd

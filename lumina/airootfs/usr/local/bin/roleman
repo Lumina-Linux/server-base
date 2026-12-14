@@ -1,19 +1,49 @@
 #!/bin/bash
+set -uo pipefail
 
 # ==============================================================================
 # LUMINA SERVER - DYNAMIC ROLE MANAGER
 # ==============================================================================
 
-# Verify superuser privileges
 if [[ $EUID -ne 0 ]]; then
    echo "Execution halted. Root privileges are required to run this utility."
    exit 1
 fi
 
+if ! command -v whiptail >/dev/null 2>&1; then
+   echo "Error: 'whiptail' (package 'libnewt') is required to run roleman."
+   exit 1
+fi
+
+IN_CHROOT="false"
+if systemd-detect-virt --chroot >/dev/null 2>&1; then
+    IN_CHROOT="true"
+fi
+
 # 1. ROLE DICTIONARY (Single Source of Truth)
-# Format: [Role_ID]="package1 package2 package3"
 declare -A ROLES
 declare -A DESC
+declare -A SERVICES
+
+SERVICES[net-ssh]="sshd.service"
+SERVICES[sec-ufw]="ufw.service"
+SERVICES[sec-firewalld]="firewalld.service"
+SERVICES[core-dnsmasq]="dnsmasq.service"
+SERVICES[core-bind]="named.service"
+SERVICES[core-kea]="kea-dhcp4.service"
+SERVICES[virt-docker]="docker.service"
+SERVICES[virt-kvm]="libvirtd.service"
+SERVICES[web-nginx]="nginx.service"
+SERVICES[web-caddy]="caddy.service"
+SERVICES[web-apache]="httpd.service"
+SERVICES[web-tomcat]="tomcat10.service"
+SERVICES[db-valkey]="valkey.service"
+SERVICES[mgmt-cockpit]="cockpit.socket"
+SERVICES[mgmt-vpn]="tailscaled.service"
+SERVICES[store-samba]="smb.service"
+SERVICES[store-nfs]="nfs-server.service"
+SERVICES[lb-haproxy]="haproxy.service"
+SERVICES[obs-stack]="prometheus.service grafana.service"
 
 ORDEN_ROLES=(
     "kernel-lts" "kernel-hardened"
@@ -21,7 +51,7 @@ ORDEN_ROLES=(
     "core-dnsmasq" "core-bind" "core-kea" "core-ldap"
     "virt-podman" "virt-docker" "virt-kvm"
     "web-nginx" "web-caddy" "web-apache" "web-tomcat"
-    "db-postgres" "db-mariadb" "db-redis"
+    "db-postgres" "db-mariadb" "db-valkey"
     "mgmt-cockpit" "mgmt-ansible" "mgmt-vpn"
     "store-samba" "store-nfs"
     "backup-snapper"
@@ -74,16 +104,16 @@ ROLES[web-caddy]="caddy"
 DESC[web-caddy]="Caddy Server (Auto SSL)"
 ROLES[web-apache]="apache"
 DESC[web-apache]="Apache HTTP Server"
-ROLES[web-tomcat]="tomcat"
-DESC[web-tomcat]="Apache Tomcat (Java Environment)"
+ROLES[web-tomcat]="tomcat10"
+DESC[web-tomcat]="Apache Tomcat 10 (Java Environment)"
 
 # --- GROUP 6: DATABASE SYSTEMS ---
 ROLES[db-postgres]="postgresql"
 DESC[db-postgres]="PostgreSQL (Relational Engine)"
 ROLES[db-mariadb]="mariadb"
 DESC[db-mariadb]="MariaDB (MySQL Drop-in Replacement)"
-ROLES[db-redis]="redis"
-DESC[db-redis]="Redis (In-Memory Cache & NoSQL)"
+ROLES[db-valkey]="valkey"
+DESC[db-valkey]="Valkey (Redis-compatible In-Memory Store)"
 
 # --- GROUP 7: MANAGEMENT AND AUTOMATION ---
 ROLES[mgmt-cockpit]="cockpit cockpit-storaged"
@@ -131,75 +161,216 @@ DESC[obs-stack]="Observability Stack (Prometheus & Grafana)"
 ROLES[perf-numa]="numactl"
 DESC[perf-numa]="NUMA Management (CPU/Memory Optimization)"
 
+# Helper: keep systemd-boot / GRUB entries in sync when kernels are added or removed
+sync_boot_entries() {
+    if [ -d /boot/loader/entries ]; then
+        local base_opts
+        base_opts=$(grep -m1 '^options ' /boot/loader/entries/*.conf 2>/dev/null || true)
+        for k in linux-lts linux-hardened; do
+            if [ -f "/boot/vmlinuz-$k" ]; then
+                # Avoid creating duplicate entry if another .conf (e.g. lumina.conf) already boots this kernel
+                if [ -n "$base_opts" ] && ! grep -qE "^linux[[:space:]]+/vmlinuz-${k}$" /boot/loader/entries/*.conf 2>/dev/null; then
+                    {
+                        echo "title   Lumina Server ($k)"
+                        echo "linux   /vmlinuz-$k"
+                        if [ -f /boot/amd-ucode.img ]; then echo "initrd  /amd-ucode.img"; fi
+                        if [ -f /boot/intel-ucode.img ]; then echo "initrd  /intel-ucode.img"; fi
+                        echo "initrd  /initramfs-$k.img"
+                        echo "$base_opts"
+                    } > "/boot/loader/entries/lumina-$k.conf"
+                fi
+            else
+                rm -f "/boot/loader/entries/lumina-$k.conf"
+            fi
+        done
+    elif [ -f /boot/grub/grub.cfg ] && command -v grub-mkconfig >/dev/null 2>&1; then
+        grub-mkconfig -o /boot/grub/grub.cfg
+    fi
+}
+
 # 2. STATE AUDIT (System Awareness)
-# Check currently installed packages and build the array for whiptail
 MENU_OPTIONS=()
 INITIALLY_INSTALLED=()
 
 for ROLE_ID in "${ORDEN_ROLES[@]}"; do
-    # pacman -T checks for missing dependencies. Returns 0 if all are installed.
+    # shellcheck disable=SC2086
     if pacman -T ${ROLES[$ROLE_ID]} &>/dev/null; then
         STATE="ON"
         INITIALLY_INSTALLED+=("$ROLE_ID")
     else
         STATE="OFF"
     fi
-    # Append elements to the menu array (ID, Description, State)
     MENU_OPTIONS+=("$ROLE_ID" "${DESC[$ROLE_ID]}" "$STATE")
 done
 
-# 3. VISUAL INTERFACE (Whiptail)
-SELECTION_STR=$(whiptail --title "Lumina Server - Role Manager" --checklist \
-"Check or uncheck server roles. Checked roles are currently installed.\n[Space] to select | [Enter] to confirm:" \
-22 75 12 "${MENU_OPTIONS[@]}" 3>&1 1>&2 2>&3)
+# 3. VISUAL INTERFACE & CONFLICT VALIDATION LOOP
+while true; do
+    SELECTION_STR=$(whiptail --title "Lumina Server - Role Manager" --checklist \
+    "Check or uncheck server roles. Checked roles are currently installed.\n[Space] to select | [Enter] to confirm:" \
+    22 78 12 "${MENU_OPTIONS[@]}" 3>&1 1>&2 2>&3)
 
-# Handle user cancellation (Esc/Cancel)
-if [ $? -ne 0 ]; then
-    echo -e "\n==> Operation cancelled. Server state remains unmodified."
-    exit 0
-fi
+    if [ $? -ne 0 ]; then
+        echo -e "\n==> Operation cancelled. Server state remains unmodified."
+        exit 0
+    fi
 
-# Clean up quotes from whiptail output to create a clean array
-read -a USER_SELECTION <<< $(echo $SELECTION_STR | tr -d '"')
+    read -r -a USER_SELECTION <<< "$(echo "$SELECTION_STR" | tr -d '"')"
+    SEL_PAD=" ${USER_SELECTION[*]} "
+
+    # Check mutually exclusive roles
+    if [[ "$SEL_PAD" == *" virt-podman "* && "$SEL_PAD" == *" virt-docker "* ]]; then
+        whiptail --title "Role Conflict" --msgbox "Conflict: 'virt-podman' (includes podman-docker) and 'virt-docker' cannot be installed together.\n\nPlease select only one container engine." 12 68
+        continue
+    fi
+    if [[ "$SEL_PAD" == *" sec-ufw "* && "$SEL_PAD" == *" sec-firewalld "* ]]; then
+        whiptail --title "Role Conflict" --msgbox "Conflict: 'sec-ufw' and 'sec-firewalld' cannot be active at the same time.\n\nPlease select only one firewall." 12 68
+        continue
+    fi
+
+    # Compute teardown & provisioning sets
+    ROLES_TO_REMOVE=()
+    PACKAGES_TO_PURGE=()
+    for OLD_ROLE in "${INITIALLY_INSTALLED[@]}"; do
+        if [[ "$SEL_PAD" != *" ${OLD_ROLE} "* ]]; then
+            ROLES_TO_REMOVE+=("$OLD_ROLE")
+            # shellcheck disable=SC2206
+            PACKAGES_TO_PURGE+=(${ROLES[$OLD_ROLE]})
+        fi
+    done
+
+    PACKAGES_TO_INSTALL=()
+    NEW_ROLES_ADDED=()
+    KERNEL_CHANGED="false"
+    for NEW_ROLE in "${USER_SELECTION[@]}"; do
+        if [[ ! " ${INITIALLY_INSTALLED[*]} " =~ " ${NEW_ROLE} " ]]; then
+            # shellcheck disable=SC2206
+            PACKAGES_TO_INSTALL+=(${ROLES[$NEW_ROLE]})
+            NEW_ROLES_ADDED+=("$NEW_ROLE")
+            [[ "$NEW_ROLE" == kernel-* ]] && KERNEL_CHANGED="true"
+        fi
+    done
+
+    # Prevent removing the server's last remaining kernel
+    if [[ " ${ROLES_TO_REMOVE[*]} " == *"kernel-"* ]]; then
+        KERNEL_CHANGED="true"
+        REMAINING_KERNELS=0
+        PURGE_PAD=" ${PACKAGES_TO_PURGE[*]} "
+        INST_PAD=" ${PACKAGES_TO_INSTALL[*]} "
+        for k in linux linux-lts linux-hardened; do
+            if { pacman -Qq "$k" >/dev/null 2>&1 || [[ "$INST_PAD" == *" $k "* ]]; } && [[ "$PURGE_PAD" != *" $k "* ]]; then
+                REMAINING_KERNELS=$((REMAINING_KERNELS + 1))
+            fi
+        done
+        if [ "$REMAINING_KERNELS" -eq 0 ]; then
+            whiptail --title "Kernel Protection" --msgbox "Action blocked: You cannot remove the only installed kernel on this server.\n\nKeep the current kernel selected or add another kernel before removing it." 12 68
+            continue
+        fi
+    fi
+
+    break
+done
 
 # 4. TEARDOWN LOGIC (Roles deselected by the user)
-ROLES_TO_REMOVE=()
-PACKAGES_TO_PURGE=()
-
-for OLD_ROLE in "${INITIALLY_INSTALLED[@]}"; do
-    # If a previously installed role is NOT in the new selection...
-    if [[ ! " ${USER_SELECTION[@]} " =~ " ${OLD_ROLE} " ]]; then
-        ROLES_TO_REMOVE+=("$OLD_ROLE")
-        PACKAGES_TO_PURGE+=(${ROLES[$OLD_ROLE]})
-    fi
-done
-
 if [ ${#PACKAGES_TO_PURGE[@]} -gt 0 ]; then
-    whiptail --title "SYSTEM MODIFICATION WARNING" \
-    --yesno "Warning: You have deselected currently active roles.\n\nThis action will remove the associated dependencies but will PRESERVE your configuration files (.pacsave):\n\n${ROLES_TO_REMOVE[*]}\n\nProceed with package removal?" 14 70
-
-    if [ $? -eq 1 ]; then
+    EXTRA_WARN=""
+    if [[ " ${ROLES_TO_REMOVE[*]} " == *" net-manager "* ]]; then
+        EXTRA_WARN="\n\nDANGER: Removing 'net-manager' may disconnect this server from the network!"
+    fi
+    if ! whiptail --title "SYSTEM MODIFICATION WARNING" \
+        --yesno "Warning: You have deselected currently active roles.\n\nThis action will stop/disable their services and remove the associated packages (config files are preserved as .pacsave):\n\n${ROLES_TO_REMOVE[*]}${EXTRA_WARN}\n\nProceed with package removal?" 16 72; then
         echo -e "\n==> Operation aborted. Active services have been preserved."
         exit 0
-    else
-        echo -e "\n==> Executing dependency removal..."
-        pacman -Rs "${PACKAGES_TO_PURGE[@]}" --noconfirm
+    fi
+
+    # Stop & disable services cleanly before removing binaries
+    SERVICES_TO_DISABLE=()
+    for R in "${ROLES_TO_REMOVE[@]}"; do
+        if [[ -n "${SERVICES[$R]:-}" ]]; then
+            # shellcheck disable=SC2206
+            SERVICES_TO_DISABLE+=(${SERVICES[$R]})
+        fi
+    done
+    if [ ${#SERVICES_TO_DISABLE[@]} -gt 0 ]; then
+        if [ "$IN_CHROOT" = "true" ]; then
+            systemctl disable "${SERVICES_TO_DISABLE[@]}" 2>/dev/null || true
+        else
+            systemctl disable --now "${SERVICES_TO_DISABLE[@]}" 2>/dev/null || true
+        fi
+    fi
+
+    echo -e "\n==> Executing dependency removal..."
+    if ! pacman -Rs "${PACKAGES_TO_PURGE[@]}"; then
+        echo -e "\n[!] Package removal failed or was cancelled. Aborting."
+        exit 1
     fi
 fi
 
-# 5. PROVISIONING LOGIC (Only roles strictly added by the user)
-PACKAGES_TO_INSTALL=()
-for NEW_ROLE in "${USER_SELECTION[@]}"; do
-    if [[ ! " ${INITIALLY_INSTALLED[@]} " =~ " ${NEW_ROLE} " ]]; then
-        PACKAGES_TO_INSTALL+=(${ROLES[$NEW_ROLE]})
-    fi
-done
-
+# 5. PROVISIONING LOGIC (Full sync -Syu to avoid partial upgrades on Arch)
 if [ ${#PACKAGES_TO_INSTALL[@]} -gt 0 ]; then
     echo -e "\n==> Deploying new infrastructure components..."
-    pacman -Sy "${PACKAGES_TO_INSTALL[@]}"
+    if ! pacman -Syu --needed "${PACKAGES_TO_INSTALL[@]}"; then
+        echo -e "\n[!] Package installation failed or was cancelled. Aborting."
+        exit 1
+    fi
+
+    # Optional SSH root-login hardening BEFORE enabling/starting sshd
+    if [[ " ${NEW_ROLES_ADDED[*]} " == *" net-ssh "* ]]; then
+        if whiptail --title "Lumina Server - SSH Hardening" \
+            --yesno "Do you want to disable direct root login over SSH (PermitRootLogin no)?\n(Recommended — log in with your admin user and use sudo)" 12 68; then
+            mkdir -p /etc/ssh/sshd_config.d
+            echo "PermitRootLogin no" > /etc/ssh/sshd_config.d/99-lumina-hardening.conf
+            chmod 644 /etc/ssh/sshd_config.d/99-lumina-hardening.conf
+        fi
+    fi
+
+    # Optional service enablement for newly installed roles
+    SERVICES_TO_ENABLE=()
+    for R in "${NEW_ROLES_ADDED[@]}"; do
+        if [[ -n "${SERVICES[$R]:-}" ]]; then
+            # shellcheck disable=SC2206
+            SERVICES_TO_ENABLE+=(${SERVICES[$R]})
+        fi
+    done
+
+    if [ ${#SERVICES_TO_ENABLE[@]} -gt 0 ]; then
+        if whiptail --title "Lumina Server - Enable Services" \
+            --yesno "Do you want to enable the systemd services for the newly installed roles?\n\n${SERVICES_TO_ENABLE[*]}" 14 70; then
+            if [ "$IN_CHROOT" = "true" ]; then
+                systemctl enable "${SERVICES_TO_ENABLE[@]}" || true
+            else
+                systemctl enable --now "${SERVICES_TO_ENABLE[@]}" || true
+            fi
+        fi
+    fi
+
+    # Coordinated SSH + UFW safety (prevent admin lockout)
+    if pacman -Qq ufw >/dev/null 2>&1 && [[ " ${NEW_ROLES_ADDED[*]} " == *" sec-ufw "* || " ${NEW_ROLES_ADDED[*]} " == *" net-ssh "* || " ${NEW_ROLES_ADDED[*]} " == *" mgmt-cockpit "* ]]; then
+        ufw default deny incoming >/dev/null 2>&1 || true
+        ufw default allow outgoing >/dev/null 2>&1 || true
+        if pacman -Qq openssh >/dev/null 2>&1; then
+            ufw allow 22/tcp comment 'OpenSSH' >/dev/null 2>&1 || true
+            echo "  [i] UFW rule added: allow 22/tcp (OpenSSH) to prevent SSH lockout."
+        fi
+        if pacman -Qq cockpit >/dev/null 2>&1; then
+            ufw allow 9090/tcp comment 'Cockpit' >/dev/null 2>&1 || true
+            echo "  [i] UFW rule added: allow 9090/tcp (Cockpit)."
+        fi
+        ufw --force enable >/dev/null 2>&1 || true
+    fi
+
+    if [[ " ${NEW_ROLES_ADDED[*]} " == *" db-postgres "* ]]; then
+        echo "  [i] PostgreSQL installed: initialize data dir with 'su - postgres -c \"initdb -D /var/lib/postgres/data\"' before enabling postgresql.service."
+    fi
+    if [[ " ${NEW_ROLES_ADDED[*]} " == *" db-mariadb "* ]]; then
+        echo "  [i] MariaDB installed: initialize data dir with 'mariadb-install-db --user=mysql --basedir=/usr --datadir=/var/lib/mysql' before enabling mariadb.service."
+    fi
 else
     echo -e "\n==> No new packages selected for installation."
+fi
+
+if [ "$KERNEL_CHANGED" = "true" ]; then
+    echo -e "\n==> Synchronizing bootloader entries..."
+    sync_boot_entries
 fi
 
 echo -e "\n==> Role synchronization completed successfully!"
