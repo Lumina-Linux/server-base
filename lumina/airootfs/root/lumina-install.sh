@@ -18,6 +18,19 @@ FAIL_FLAG="/tmp/lumina_install.failed"
 : > "$LOG_FILE"
 rm -f "$FAIL_FLAG"
 
+# Suppress kernel console messages so they do not overwrite the whiptail TUI
+ORIG_PRINTK_LEVEL=""
+if [ -r /proc/sys/kernel/printk ]; then
+    ORIG_PRINTK_LEVEL=$(awk '{print $1}' /proc/sys/kernel/printk 2>/dev/null || true)
+    dmesg -n 1 2>/dev/null || true
+fi
+restore_console() {
+    if [ -n "$ORIG_PRINTK_LEVEL" ]; then
+        dmesg -n "$ORIG_PRINTK_LEVEL" 2>/dev/null || true
+    fi
+}
+trap restore_console EXIT
+
 exit_on_cancel() {
     if [ "$1" -ne 0 ]; then
         clear
@@ -43,27 +56,65 @@ exit_on_cancel $?
 # ------------------------------------------------------------------------------
 # STEP 2: NETWORK CONFIGURATION & VALIDATION
 # ------------------------------------------------------------------------------
-whiptail --title "$TITLE - Network" --infobox "Checking current network status..." 8 50
-sleep 1
+check_internet() {
+    {
+        echo "--- [NET] Connectivity check ($(date -Iseconds)) ---"
+        ip -br addr 2>&1 || true
+    } >> "$LOG_FILE"
 
-if curl -fsI --connect-timeout 5 https://repo.luminalinux.org >/dev/null 2>&1 || ping -c 1 -W 3 archlinux.org >/dev/null 2>&1; then
-    NET_STATUS="Internet connection DETECTED."
-else
-    NET_STATUS="NO internet connection detected."
-fi
+    if timeout 6 curl -fsSI --connect-timeout 4 --max-time 5 https://repo.luminalinux.org/lumina.db >/dev/null 2>> "$LOG_FILE"; then
+        echo "[NET] OK via https://repo.luminalinux.org/lumina.db" >> "$LOG_FILE"
+        return 0
+    fi
+    if timeout 6 curl -fsSI --connect-timeout 4 --max-time 5 http://ping.archlinux.org/nm-check.txt >/dev/null 2>> "$LOG_FILE"; then
+        echo "[NET] OK via http://ping.archlinux.org/nm-check.txt" >> "$LOG_FILE"
+        return 0
+    fi
+    if timeout 4 ping -4 -c 1 -W 3 archlinux.org >/dev/null 2>> "$LOG_FILE" \
+        || timeout 4 ping -6 -c 1 -W 3 archlinux.org >/dev/null 2>> "$LOG_FILE"; then
+        echo "[NET] OK via ping archlinux.org" >> "$LOG_FILE"
+        return 0
+    fi
 
-if whiptail --title "$TITLE - Network Configuration" --yesno "Status: $NET_STATUS\n\nDo you want to manually configure the network now?\n(Highly recommended to set a Static IP for servers)" 12 65; then
-    nmtui
-fi
+    echo "[NET] All connectivity checks failed." >> "$LOG_FILE"
+    return 1
+}
 
-whiptail --title "$TITLE - Network" --infobox "Validating connection for package download..." 8 50
-sleep 1
+whiptail --title "$TITLE - Network" --infobox "Waiting for NetworkManager..." 8 50
+nm-online -q -t 5 >/dev/null 2>&1 || true
 
-if ! curl -fsI --connect-timeout 5 https://repo.luminalinux.org >/dev/null 2>&1 && ! ping -c 1 -W 3 archlinux.org >/dev/null 2>&1; then
-    whiptail --title "$TITLE - Critical Error" --msgbox "No internet connection available. Pacstrap cannot download packages.\n\nThe installation will now abort." 12 55
-    clear
-    exit 1
-fi
+while true; do
+    whiptail --title "$TITLE - Network" --infobox "Checking current network status..." 8 50
+    if check_internet; then
+        NET_OK=true
+        NET_STATUS="Internet connection DETECTED."
+    else
+        NET_OK=false
+        NET_STATUS="NO internet connection detected."
+    fi
+
+    if whiptail --title "$TITLE - Network Configuration" --yesno "Status: $NET_STATUS\n\nDo you want to manually configure the network now?\n(Highly recommended to set a Static IP for servers)" 12 65; then
+        nmtui
+        whiptail --title "$TITLE - Network" --infobox "Applying network configuration..." 8 50
+        nm-online -q -t 8 >/dev/null 2>&1 || sleep 2
+        NET_OK=false
+    fi
+
+    if [ "$NET_OK" = true ]; then
+        break
+    fi
+
+    whiptail --title "$TITLE - Network" --infobox "Validating connection for package download..." 8 50
+    if check_internet; then
+        break
+    fi
+
+    NET_DIAG=$(nmcli -t -f DEVICE,TYPE,STATE dev status 2>/dev/null | grep -v ':loopback:' | head -n 3 | tr '\n' ' ' || true)
+    if ! whiptail --title "$TITLE - Network Error" --yesno "No internet connection available. Pacstrap cannot download packages.\n\nInterfaces: ${NET_DIAG:-none}\nDetails logged to: $LOG_FILE\n\nDo you want to go back and configure the network again?" 14 68; then
+        clear
+        exit 1
+    fi
+done
 
 # ------------------------------------------------------------------------------
 # STEP 3: KEYBOARD, LOCALE, TIMEZONE, KERNEL, SWAP, SNAPSHOTS & ENCRYPTION
@@ -389,7 +440,7 @@ exit_on_cancel $?
 
     mkfs.btrfs -f -L LUMINA "$FS_DEV" >> "$LOG_FILE" 2>&1
 
-    mount "$FS_DEV" /mnt >> "$LOG_FILE" 2>&1
+    mount -t btrfs "$FS_DEV" /mnt >> "$LOG_FILE" 2>&1
     btrfs subvolume create /mnt/@ >> "$LOG_FILE" 2>&1
     btrfs subvolume create /mnt/@home >> "$LOG_FILE" 2>&1
     btrfs subvolume create /mnt/@log >> "$LOG_FILE" 2>&1
@@ -407,21 +458,21 @@ exit_on_cancel $?
     echo "XXX"
 
     BTRFS_OPTS="defaults,noatime,compress=zstd,space_cache=v2,discard=async"
-    mount -o "${BTRFS_OPTS},subvol=@" "$FS_DEV" /mnt >> "$LOG_FILE" 2>&1
+    mount -t btrfs -o "${BTRFS_OPTS},subvol=@" "$FS_DEV" /mnt >> "$LOG_FILE" 2>&1
     mkdir -p /mnt/{boot,home,var/log,var/cache/pacman/pkg}
-    mount -o "${BTRFS_OPTS},subvol=@home" "$FS_DEV" /mnt/home >> "$LOG_FILE" 2>&1
-    mount -o "${BTRFS_OPTS},subvol=@log" "$FS_DEV" /mnt/var/log >> "$LOG_FILE" 2>&1
-    mount -o "${BTRFS_OPTS},subvol=@pkg" "$FS_DEV" /mnt/var/cache/pacman/pkg >> "$LOG_FILE" 2>&1
+    mount -t btrfs -o "${BTRFS_OPTS},subvol=@home" "$FS_DEV" /mnt/home >> "$LOG_FILE" 2>&1
+    mount -t btrfs -o "${BTRFS_OPTS},subvol=@log" "$FS_DEV" /mnt/var/log >> "$LOG_FILE" 2>&1
+    mount -t btrfs -o "${BTRFS_OPTS},subvol=@pkg" "$FS_DEV" /mnt/var/cache/pacman/pkg >> "$LOG_FILE" 2>&1
 
     if [ "$ENABLE_SNAPSHOTS" = "true" ]; then
         mkdir -p /mnt/.snapshots
-        mount -o "${BTRFS_OPTS},subvol=@snapshots" "$FS_DEV" /mnt/.snapshots >> "$LOG_FILE" 2>&1
+        mount -t btrfs -o "${BTRFS_OPTS},subvol=@snapshots" "$FS_DEV" /mnt/.snapshots >> "$LOG_FILE" 2>&1
     fi
 
     if [ "$BOOT_MODE" = "uefi" ]; then
-        mount -o umask=0077 "$BOOT_FS_PART" /mnt/boot >> "$LOG_FILE" 2>&1
+        mount -t vfat -o umask=0077 "$BOOT_FS_PART" /mnt/boot >> "$LOG_FILE" 2>&1
     elif [ -n "$BOOT_FS_PART" ]; then
-        mount "$BOOT_FS_PART" /mnt/boot >> "$LOG_FILE" 2>&1
+        mount -t ext4 "$BOOT_FS_PART" /mnt/boot >> "$LOG_FILE" 2>&1
     fi
 
     echo "XXX"
